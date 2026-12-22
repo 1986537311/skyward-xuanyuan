@@ -20,6 +20,7 @@
 | 想知道设备适配改了什么、怎么刷、怎么回退 | [xuanyuan-port.md](xuanyuan-port.md) |
 | 想确认这些结论有没有证据 | [verification.md](verification.md) |
 | 想知道发布前清掉了哪些敏感信息 | [privacy.md](privacy.md) |
+| 换机器接续、想知道上一轮做到哪与下一步做什么 | [handoff.md](handoff.md) |
 
 ## 文档一览
 
@@ -31,6 +32,7 @@
 | [xuanyuan-port.md](xuanyuan-port.md) | 设备适配：机型与内核参数、与上游 `xuanyuan.toml` 的差异、分区布局、刷写与备份、与 Magisk 的关系 | 在真机上操作的人 |
 | [verification.md](verification.md) | 验证记录：单元测试、真实镜像 round-trip、真机加载实测、静态检查结果，以及尚未验证的部分 | 想核对结论的人 |
 | [privacy.md](privacy.md) | 发布前审计：被移除的内容、保留的内容及理由、审计方法与可复现命令 | 关心仓库卫生的人 |
+| [handoff.md](handoff.md) | 交接：环境与入口、已合入的改动、蜂窝与充电已确认的事实（含**被证伪的判据**）、SIM 与双卡现状、踩过的坑、下一步优先级 | 换机器继续开发的人 |
 
 ## 一分钟速览
 
