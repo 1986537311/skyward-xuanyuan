@@ -100,6 +100,25 @@ dial: subscription 1  →  slot 1 ready (3 tries); slot 2 initializing (0 tries)
 
 ## 六、操作要点（踩过的坑）
 
+### 调试产物一律落 `/data`，不要落 `/tmp`
+
+**modem 会把 recovery 带崩重启**，而 `/tmp` 是 tmpfs——崩一次，脚本和日志一起没，这一轮等于白跑。所以固定成这个流程：
+
+1. **先进 recovery**（`device_reboot`，target=recovery）。解密只能在 recovery 自己的解密页里做——进之前用户什么也做不了，所以不能提前问。
+2. **进去之后、执行任何操作之前，立即推选项**（用 `question` 工具，会推到手机，可直接在手机上选）。理由很实际：**用户不会自己知道手机什么时候进了 recovery**。agent 默默进去、默默等、或者默默改道用 `/tmp`，用户都无从判断，结果就是两边错位——agent 以为用户不想配合，用户以为 agent 还在准备。
+
+   - 「我现在解密并挂载 `/data`，确认后你再开始」
+   - 「直接用 `/tmp`，接受崩溃丢日志」
+   - 「暂停」
+
+3. **用户确认之后才开始跑**：确认前不跑 dial、不写 `/tmp`、不改道。执行前再查一次 `/data` 是否已挂载且可写：读 `/proc/mounts`，再试写一个 `/data/local/tmp/.probe`。仍未挂就停下来重新推选项，**不要自己尝试解密**——这台机器开了手机分身，解密有两个凭据，只有用户知道该输哪个。
+   纯告知（任务跑完、结果出来）才用 `notify_phone`；需要用户**做选择**时一律用 `question`，否则用户只能自己回来看。
+4. 把脚本与日志目录 `files_push` 到 `/data/local/tmp/skyward-debug/`（该路径在 MCP 的 `path_whitelist` 内）。
+5. 日志写 `/data/local/tmp/skyward-debug/logs/<时间戳>/`。
+6. **崩溃重启之后**：重新进 recovery → 重新解密挂载 → 直接读那个目录。崩溃前的日志（包括最后几行）都还在，不用重刷镜像、不用重跑整轮。
+
+收益很直接：崩溃的代价从"重刷 + 重跑一整轮"降到"重新解密一次"。
+
 - **`--dial` 是单次的**：同一次 recovery 里第二次会以 `request 6` EINVAL 失败。测量必须抓"重启后第一次 dial"。
 - **`--dial` 退出即拆链路**：ping 只能在 dial 运行窗口内做，用 `shell_bg_start` 而不是 `shell_run`（后者 220 秒硬上限）。
 - **刷机现在走 MCP**（已修复）：先进系统态/recovery 态做 `fastboot_backup_partition`（两个槽都要）→ `device_reboot`(bootloader) → `fastboot_flash` 带确认令牌。**顺序关键：备份必须在进 bootloader 之前。** 之前 `fastboot_flash` 因 `backup_done=False` 硬编码而对 boot/system/recovery 永远返回 `BACKUP_REQUIRED`，已修。
