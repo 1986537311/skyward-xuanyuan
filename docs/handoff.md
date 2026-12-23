@@ -21,7 +21,7 @@
 
 ## 二、本轮已合入 main 的东西
 
-`main` = `68a0657`。按时间顺序：
+`main` = `d1b581f`。按时间顺序：
 
 | PR | 内容 |
 | --- | --- |
@@ -31,8 +31,12 @@
 | #4 | `fix(ipa)`：判别器按 `rule_idx` 计数（本内核印 `rt_tbl_idx` 不印 `rt_tbl_hdl`，旧计数恒为 0） |
 | #5 | `fix(ipa)`：下行规则改装到"下行到达的那条管"，client 改为**探测**而非硬编码 |
 | #6 | `feat(ipa)`：`--flt-probe` 一次性探测 16 个 client 哪些接受规则 |
+| #7 | `fix(cellular)`：`sim()` 绑定卡未就绪时回退到已就绪的卡，`bind()` 跟随实际用卡 |
+| #8 | `feat(cellular)`：打印 `OpenDataPort` 回复、`SetDataFormat` 后回读、握手检索从 4 个关键词扩到 12 个 |
+| #9 | `feat(cellular)`：`--port-probe` 一次 dial 试 7 种 `OpenDataPort` 请求形状，**判据换成"`GetDataFormat` 能否回读"** |
+| #10 | `fix(cellular)`：修正两处读错 TLV——`data_port` 不再读规范里不存在的 port id；`data_format` 改从 `0x11` 读链路层协议（`0x02` = raw-ip） |
 
-**进行中**：`fix/sim-ready-fallback` —— `sim()` 绑定卡未就绪时回退到已就绪的卡（见第五节）。
+另有两次 `docs` 提交：交接文档建立、`/data` 落盘与通知流程。
 
 ---
 
@@ -60,6 +64,25 @@
 **结论**：过滤规则的位置基本可以排除（装在 `12` 上拓扑正确、规则确实进了硬件、下行仍 0）。`EPERM` 落在 CONS 端大概率是正常的——过滤规则本来就只加在生产端。**方向应转向 modem 那一侧没把下行送进 IPA。**
 
 `hdr_ofst:18` 那个假设**已证伪**：它属于 `COMRTBLLANv4`（tbl 13），不在 WAN 路径上；`ipa_dflt_wan_rt` 两侧都是 `hdr_ofst:0`。
+
+**请求形状也已排除**：`--port-probe` 试了 7 种 `OpenDataPort` 请求形状**加基线**，`GetDataFormat` **一律回 `QMI_ERR_48`**——**包括形状 E，也就是 dial 自己在用、上行一直靠它跑的那个**。所以形状不是原因；同时也说明 `GetDataFormat` 不适合当"端口是否存在"的探针，它不区分形状。
+
+**剩下的硬信号**：IPA `msg` 表 **62 项全部 `W:0 R:0`**（Android 正常态是 `msg[39: IPA_SET_MTU] W:41 R:41`）。驱动与 modem 固件整次开机零交互。
+
+### 新阻塞：recovery 里 modem 注册不上（2026-12-23 实测）
+
+三次尝试**全部**卡在注册闸门：`registration=not registered packet=detached **radio=none**` 持续 75 秒后放弃，**从未发起数据呼叫**。所以 `data-port:` / `format:` 两行根本没执行到，**PR #10 的两个回读修正至今未被真机验证**（对照基线：修正前是 `... names no port id at all` 与 `... its link layer protocol is no link layer protocol named at all`，新版输出必须与这两句不同）。
+
+关键对照：**同一台手机在 Android 里双卡 `LOADED,LOADED`、`LTE,NR_SA` 都注册上了**。所以 modem 与 SIM 本身没坏，问题在 recovery 这条路径上。
+
+而且**之前几轮 recovery 是能注册的**（`radio=lte`，4 秒成功），所以这不是结构性缺陷，是状态相关。
+
+两个互斥候选，**尚未定**：
+
+- **A（优先）**：recovery 里 slot 1 卡在 `initializing (0 tries)`，而 Android 里它是 `LOADED`；之前成功那几轮恰恰是 slot 1 就绪时。这条能解释"为什么以前能、现在不能"。
+- **B**：运营商软件配置（carrier MBN / QMI PDC `0x50`）没被激活。dmesg 显示 `tftp_server` 确实读了硬件射频配置 `/vendor/modem_firmware/image/modem_pr/mcfg/configs/mcfg_ddr/rf/rf_config_1205_0_0.mbn`（**文件存在**，该目录共 41 个），所以不是文件缺失；但 `mcfg_sw`（运营商软件层）只有 `generic` 加几个 txt，而那一层在 Android 上靠 PDC 主动激活。这与 MIX 4 那条线早前的结论一致。缺点是解释不了"以前为什么能通"。
+
+另：modem 首次启动会失败（`request_firmware failed: -2` → `Boot failed: -2`），靠 `remoteproc-retry` 才 `is now up`；**冷启动时 dial 必被注册闸门拒，脚本要带重试（3 次、间隔 15 s）**。
 
 ### 三个可直接用的抓手
 
@@ -133,14 +156,17 @@ dial: subscription 1  →  slot 1 ready (3 tries); slot 2 initializing (0 tries)
 
 ## 七、下一步（按优先级）
 
-1. **P1 下行**：按第三节的三个抓手查 modem 为什么不送下行。这是唯一挡着"蜂窝可用"的东西。
-2. **P3 充电**：电池仍不进电；先修"recovery 里电流读数不可信"这个判据问题，再做原装充电器对照。
-3. **自动选卡 / P4 双卡**：`sim()` 回退只是小补，完整双卡仍未做。
-4. 仍挂着的旧项：Magisk/SukiSU 完整 round-trip（移除+还原）、在线更新 Magisk 本体、fork release 通道停在 `bedecf2`、`PUT_RT_TBL` 的 `tbl_ref` 每次 dial +2 泄漏（无害）。
+1. **先解开 recovery 里注册不上的阻塞**（第三节末）。这是当前最靠前的一堵墙：没有连通的通话，IPA 那条线无从测起，两个回读修正也验证不了。建议先查候选 **A**——为什么 recovery 里 slot 1 一直 `initializing` 而 Android 里是 `LOADED`。
+2. **验证 PR #10 的两个回读修正**：一旦 dial 能连上，看 `data-port:` 与 `format:` 是否与修正前的原文不同。
+3. **P1 下行**：等上面两步通了，沿 `msg` 表全零这条线查驱动与 modem 固件为何零交互。
+4. **P3 充电**：电池仍不进电；先修"recovery 里电流读数不可信"这个判据问题，再做原装充电器对照。
+5. **自动选卡 / P4 双卡**：`sim()` 回退已在真机生效（日志 `the card is changed`），但它只挑"就绪"的卡，**而 ready ≠ 能注册**——这一轮就换到了一张 `radio=none` 的卡上。完整双卡仍未做。
+6. 仍挂着的旧项：Magisk/SukiSU 完整 round-trip（移除+还原）、在线更新 Magisk 本体、fork release 通道停在 `bedecf2`、`PUT_RT_TBL` 的 `tbl_ref` 每次 dial +2 泄漏（无害）。
 
 ---
 
 ## 八、本机待你处理的两件小事
 
-1. **远端还留着 5 个旧分支**（`fix/*` 4 个 + `docs/ksu-lkm-findings`）。它们已被重写过、内容干净（`ImmortalWrt` / `192.168.18.141` 都是 0 次），留着只是分支多。要清可以删。
-2. 带 token 的镜像在 `E:\MiMoProject\Xiaomi15Ultra\skyward-15ultra-ipa.img`（104857600 B），不需要可删。
+1. **本地还留着 6 个已合并的分支**（`feat/ipa-flt-probe`、`feat/port-info-probe`、`feat/qmi-path-diagnostics`、`fix/sim-ready-fallback`、`fix/wda-readbacks` 等）。内容都已在新历史里，要清可以清。
+2. **远端也还留着 5 个旧分支**（`fix/*` 4 个 + `docs/ksu-lkm-findings`），已被重写过、内容干净，留着只是分支多。
+3. 镜像与备份已经收敛成**三状态**：`skyward-xuanyuan-OS4.0.5.0.XOACNXM.img`（当前测试版，每次覆盖）、`backup/recovery_a_preflash.img`（刷机前，两槽相同时只存一份 + `recovery_preflash.SAME_SLOTS.txt` 标记）、仓库里的 `stock/recovery.img`（原厂）。**刷机备份不要另起带时间戳的文件名**，否则很快堆出一堆 100 MB 的冗余。
