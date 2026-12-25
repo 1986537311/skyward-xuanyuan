@@ -54,8 +54,8 @@ pub fn read_networks() -> Result<Kept<SavedNetworks>> {
     match with_metadata(read_networks_file) {
         Ok(kept) => Ok(kept),
         Err(e) => {
-            skyward_sys::kmsg(&format!("the networks kept were not read: {e:#}"))?;
-            Ok(Kept::Unreadable)
+            log_network_fallback(NETWORKS, &e, "empty saved network list");
+            Ok(Kept::Nothing)
         }
     }
 }
@@ -65,15 +65,24 @@ fn read_networks_file() -> Result<Kept<SavedNetworks>> {
         Ok(text) => match SavedNetworks::read(&text) {
             Ok(networks) => Ok(Kept::Held(Box::new(networks))),
             Err(e) => {
-                skyward_sys::kmsg(&format!("{NETWORKS} does not read as networks, and is written afresh: {e:#}"))?;
+                log_network_fallback(NETWORKS, &e, "empty saved network list");
                 Ok(Kept::Nothing)
             }
         },
-        // A file is written even with no network to keep, so that one
-        // missing later tells of a /metadata made afresh.
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Kept::Nothing),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            log_network_fallback(NETWORKS, &e.into(), "empty saved network list");
+            Ok(Kept::Nothing)
+        }
         Err(e) => Err(e).with_context(|| format!("read {NETWORKS}")),
     }
+}
+
+fn log_network_fallback(path: &str, error: &anyhow::Error, fallback: &str) {
+    let errno = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error))
+        .map_or_else(|| "n/a".to_string(), |errno| errno.to_string());
+    let _ = skyward_sys::kmsg(&format!("{path} could not be read (errno {errno}): {error:#}; fallback={fallback}"));
 }
 
 /// Write `settings` whole: into a file beside theirs, flushed, then moved

@@ -831,30 +831,54 @@ fn place(file: &Firmware) -> Result<()> {
     let to = Path::new(FIRMWARE).join(&file.name);
     let dir = to.parent().expect("a firmware file is in a folder");
     fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
-    let held = |path: &Path| match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if file.optional && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+    let source = match &file.partition {
+        None => PathBuf::from(&file.path),
+        Some(partition) => Path::new(PARTITIONS).join(partition).join(&file.path),
     };
     let bytes = match &file.partition {
-        None => held(Path::new(&file.path)).with_context(|| format!("read {}", file.path))?,
+        None => fs::read(&source).with_context(|| format!("read {}", source.display())),
         Some(partition) => {
             let at = Path::new(PARTITIONS).join(partition);
             fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
-            skyward_block::mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(partition), &at)?;
-            let read = held(&at.join(&file.path)).with_context(|| format!("read {} on {partition}", file.path));
-            skyward_block::mount::umount(&at)?;
-            read?
+            let device = Path::new(skyward_block::BY_NAME).join(partition);
+            skyward_block::mount::mount_ro(&device, &at).with_context(|| format!("mount {} at {}", device.display(), at.display()))?;
+            let read = fs::read(&source).with_context(|| format!("read {}", source.display()));
+            skyward_block::mount::umount(&at).with_context(|| format!("unmount {}", at.display()))?;
+            read
         }
     };
     match bytes {
-        Some(bytes) => fs::write(&to, bytes).with_context(|| format!("write {}", to.display())),
-        None => skyward_sys::kmsg(&format!("the phone has no {}, and the driver starts without it", file.path)),
+        Ok(bytes) => fs::write(&to, bytes).with_context(|| format!("write {}", to.display())),
+        Err(e) if file.optional => {
+            let errno = e
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error))
+                .map_or_else(|| "n/a".to_string(), |errno| errno.to_string());
+            match fs::remove_file(&to) {
+                Ok(()) => {}
+                Err(remove) if remove.kind() == std::io::ErrorKind::NotFound => {}
+                Err(remove) => return Err(remove).with_context(|| format!("remove stale fallback file {}", to.display())),
+            }
+            let _ = skyward_sys::kmsg(&format!(
+                "{} could not be read (errno {errno}): {e:#}; fallback=driver default (no firmware file)",
+                source.display()
+            ));
+            Ok(())
+        }
+        Err(e) => Err(e),
     }
 }
 
 /// Start the supplicant on the interface, and wait for its control socket.
 fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
+    ensure!(
+        !cfg.interface.is_empty()
+            && cfg.interface.len() <= 15
+            && cfg.interface.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')),
+        "invalid supplicant interface name {:?}",
+        cfg.interface
+    );
+    ensure!(Path::new(&cfg.supplicant).is_absolute(), "supplicant path is not absolute: {}", cfg.supplicant);
     let home = Path::new(HOME);
     let sockets = home.join("sockets");
     fs::create_dir_all(&sockets).with_context(|| format!("make {}", sockets.display()))?;
@@ -862,8 +886,18 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     std::os::unix::fs::chown(&sockets, Some(WIFI), Some(WIFI)).with_context(|| format!("give {} to the supplicant", sockets.display()))?;
     fs::set_permissions(&sockets, fs::Permissions::from_mode(0o770)).with_context(|| format!("keep {} to the supplicant", sockets.display()))?;
     let settings = home.join("wpa_supplicant.conf");
-    fs::write(&settings, format!("ctrl_interface={}\nupdate_config=0\np2p_disabled=1\npmf=1\nsae_pwe=2\n", sockets.display()))
-        .with_context(|| format!("write {}", settings.display()))?;
+    let config = format!("ctrl_interface={}\nupdate_config=0\np2p_disabled=1\npmf=1\nsae_pwe=2\n", sockets.display());
+    ensure!(
+        config.lines().eq([
+            format!("ctrl_interface={}", sockets.display()),
+            "update_config=0".to_string(),
+            "p2p_disabled=1".to_string(),
+            "pmf=1".to_string(),
+            "sae_pwe=2".to_string(),
+        ]),
+        "generated wpa_supplicant config is invalid"
+    );
+    fs::write(&settings, &config).with_context(|| format!("write {}", settings.display()))?;
     fs::set_permissions(&settings, fs::Permissions::from_mode(0o644)).with_context(|| format!("open {} to the supplicant", settings.display()))?;
     let socket = sockets.join(&cfg.interface);
     // One an earlier run left would answer nothing.
@@ -874,8 +908,15 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     if let Some(dir) = libraries {
         path.push(dir.to_string_lossy().into_owned());
     }
+    let args = ["-i", &cfg.interface, "-D", "nl80211", "-c"];
+    let _ = skyward_sys::kmsg(&format!(
+        "starting {} with arguments {:?} {}",
+        cfg.supplicant,
+        args,
+        settings.display()
+    ));
     let mut child = Process::new(&cfg.supplicant)
-        .args(["-i", &cfg.interface, "-D", "nl80211", "-c"])
+        .args(args)
         .arg(&settings)
         .env("LD_LIBRARY_PATH", path.join(":"))
         .current_dir("/")

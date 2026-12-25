@@ -179,11 +179,8 @@ pub struct Firmware {
     /// read-only while the file is read.
     #[serde(default)]
     pub partition: Option<String>,
-    /// Whether the phone may be without the file, as it is without the
-    /// MAC address until its own system has written one into the folder
-    /// its init makes for it: the driver then starts without the file, as
-    /// it does in the phone's own system. Any other failure to read it
-    /// still ends bringing the WLAN up.
+    /// Whether the driver may start without the file when it cannot be
+    /// read: the driver then uses its own default.
     #[serde(default)]
     pub optional: bool,
 }
@@ -1098,6 +1095,15 @@ mod tests {
         assert_eq!(wlan.service, "android.hardware.wifi.supplicant.ISupplicant/default");
         assert_eq!(wlan.probe, "http://connect.rom.miui.com/generate_204");
         assert_eq!(cfg.update.expect("its update server is known").server, "https://update.miui.com/updates/miotaV3.php");
+    }
+
+    #[test]
+    fn onyx_mac_is_read_from_persist_but_is_not_required_to_start_wlan() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/onyx.toml")).unwrap();
+        let wlan = cfg.wlan.expect("onyx has WLAN");
+        let mac = wlan.firmware.iter().find(|file| file.name.ends_with("wlan_mac.bin")).expect("onyx's firmware MAC");
+        assert_eq!((mac.partition.as_deref(), mac.path.as_str()), (Some("persist"), "wlan/wlan_mac.bin"));
+        assert!(mac.optional, "the driver starts without the MAC file when persist cannot supply it");
     }
 
     #[test]
