@@ -31,6 +31,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// write.
 const FIRMWARE: &str = "/etc/firmware";
 
+/// The resolver file shared by recovery tools and DNS clients.
+const RESOLV: &str = "/etc/resolv.conf";
+
 /// Where a partition a firmware file is read from is mounted meanwhile.
 const PARTITIONS: &str = "/skyward/wlan";
 
@@ -576,6 +579,9 @@ impl Station {
             Err(e) if e.is::<skyward_net::Stopped>() => return,
             Err(e) => {
                 let _ = skyward_sys::kmsg(&format!("no address: {e:#}"));
+                if let Err(dns) = write_resolv(&[]) {
+                    let _ = skyward_sys::kmsg(&format!("could not write fallback DNS resolvers: {dns:#}"));
+                }
                 r.retry_at = Some(Instant::now() + RETRY);
                 if let Some(j) = &mut self.state.joined {
                     j.stage = Stage::NoAddress(format!("{e:#}"));
@@ -598,6 +604,9 @@ impl Station {
             "{} has {} ({}) through {:?} for {} s, kept again after {} s",
             self.cfg.interface, lease.address, lease.mask, lease.router, lease.seconds, lease.renew
         ));
+        if let Err(e) = write_resolv(&lease.dns) {
+            let _ = skyward_sys::kmsg(&format!("could not write DHCP DNS resolvers: {e:#}"));
+        }
         *self.servers.lock().expect("the DNS servers are not held by a thread that panicked") = lease.dns.clone();
         let mut link = Link::new(&lease, r.mac);
         // An address kept keeps how far its network was found to reach; a
@@ -824,27 +833,108 @@ fn still_coming_up(e: &anyhow::Error) -> bool {
     e.chain().filter_map(|c| c.downcast_ref::<std::io::Error>()).any(|io| io.raw_os_error() == Some(libc::EBUSY))
 }
 
+/// Write DHCP name servers to resolv.conf, or the recovery fallbacks when
+/// DHCP supplied none or address acquisition failed.
+fn write_resolv(dhcp: &[Ipv4Addr]) -> Result<()> {
+    let fallback = [Ipv4Addr::new(223, 5, 5, 5), Ipv4Addr::new(114, 114, 114, 114)];
+    let servers: Vec<Ipv4Addr> = if dhcp.is_empty() { fallback.to_vec() } else { dhcp.iter().copied().take(2).collect() };
+    let mut text = String::new();
+    for server in &servers {
+        text.push_str(&format!("nameserver {server}\n"));
+    }
+    fs::create_dir_all("/etc").with_context(|| "make /etc for resolv.conf")?;
+    if let Err(write) = fs::write(RESOLV, &text) {
+        let mount = skyward_block::mount::mount(
+            Path::new("tmpfs"),
+            Path::new("/etc"),
+            "tmpfs",
+            &["nosuid".to_string(), "nodev".to_string(), "mode=0755".to_string()],
+        );
+        if let Err(mount) = mount {
+            let _ = skyward_sys::kmsg(&format!("failed to mount tmpfs on /etc after resolv.conf write error: {mount:#}"));
+            return Err(write).with_context(|| format!("write {} and mount tmpfs on /etc", RESOLV));
+        }
+        let _ = skyward_sys::kmsg("mounted tmpfs on /etc to make resolv.conf writable");
+        fs::write(RESOLV, &text).with_context(|| format!("write {}", RESOLV))?;
+    }
+    fs::set_permissions(RESOLV, fs::Permissions::from_mode(0o644)).with_context(|| format!("set 0644 on {}", RESOLV))?;
+    let source = if dhcp.is_empty() { "fallback" } else { "DHCP" };
+    let _ = skyward_sys::kmsg(&format!("wrote {source} DNS to {RESOLV}: {}", text.trim_end()));
+    Ok(())
+}
+
 /// Put a file the driver asks for where the firmware loader looks. One the
 /// phone may be without is passed over where the phone has none, and the
 /// loader then tells the driver so, as it does in the phone's own system.
+fn mounted_partition(partition: &str, file: &str) -> Result<Option<PathBuf>> {
+    let device = Path::new(skyward_block::BY_NAME).join(partition);
+    let dev = skyward_block::devnum(&device).with_context(|| format!("get device number for {}", device.display()))?;
+    let mut points = skyward_block::mount::points_of(dev).with_context(|| format!("read mounts of {}", device.display()))?;
+    let preferred = Path::new(PARTITIONS).join(partition);
+    points.sort_by_key(|point| {
+        if point == &preferred {
+            0
+        } else if point == Path::new("/persist") {
+            1
+        } else {
+            2
+        }
+    });
+    for point in points {
+        let source = point.join(file);
+        if source.is_file() {
+            let _ = skyward_sys::kmsg(&format!("persist reuse: {} (device {}:{}) is already mounted at {}", device.display(), dev.0, dev.1, point.display()));
+            return Ok(Some(point));
+        }
+    }
+    let _ = skyward_sys::kmsg(&format!("persist not reused: {} (device {}:{}) has no matching mounted file {}", device.display(), dev.0, dev.1, file));
+    Ok(None)
+}
+
 fn place(file: &Firmware) -> Result<()> {
     let to = Path::new(FIRMWARE).join(&file.name);
     let dir = to.parent().expect("a firmware file is in a folder");
     fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
     let source = match &file.partition {
         None => PathBuf::from(&file.path),
-        Some(partition) => Path::new(PARTITIONS).join(partition).join(&file.path),
+        Some(partition) => {
+            if let Some(point) = mounted_partition(partition, &file.path)? {
+                point.join(&file.path)
+            } else {
+                Path::new(PARTITIONS).join(partition).join(&file.path)
+            }
+        }
     };
     let bytes = match &file.partition {
         None => fs::read(&source).with_context(|| format!("read {}", source.display())),
         Some(partition) => {
-            let at = Path::new(PARTITIONS).join(partition);
-            fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
-            let device = Path::new(skyward_block::BY_NAME).join(partition);
-            skyward_block::mount::mount_ro(&device, &at).with_context(|| format!("mount {} at {}", device.display(), at.display()))?;
-            let read = fs::read(&source).with_context(|| format!("read {}", source.display()));
-            skyward_block::mount::umount(&at).with_context(|| format!("unmount {}", at.display()))?;
-            read
+            if mounted_partition(partition, &file.path)?.is_some() {
+                fs::read(&source).with_context(|| format!("read already-mounted {}", source.display()))
+            } else {
+                let at = Path::new(PARTITIONS).join(partition);
+                fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
+                let device = Path::new(skyward_block::BY_NAME).join(partition);
+                let mounted = skyward_block::mount::mount_ro(&device, &at)
+                    .with_context(|| format!("mount {} at {}", device.display(), at.display()));
+                let read = match mounted {
+                    Ok(_) => fs::read(&source).with_context(|| format!("read {}", source.display())),
+                    Err(e) => Err(e),
+                };
+                match skyward_block::mount::umount(&at) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        let _ = skyward_sys::kmsg(&format!("failed to unmount temporary persist mount {}: {e:#}", at.display()));
+                    }
+                }
+                match fs::remove_dir(&at) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        let _ = skyward_sys::kmsg(&format!("failed to clean temporary persist mount {}: {e:#}", at.display()));
+                    }
+                }
+                read
+            }
         }
     };
     match bytes {
@@ -886,17 +976,26 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     std::os::unix::fs::chown(&sockets, Some(WIFI), Some(WIFI)).with_context(|| format!("give {} to the supplicant", sockets.display()))?;
     fs::set_permissions(&sockets, fs::Permissions::from_mode(0o770)).with_context(|| format!("keep {} to the supplicant", sockets.display()))?;
     let settings = home.join("wpa_supplicant.conf");
-    let config = format!("ctrl_interface={}\nupdate_config=0\np2p_disabled=1\npmf=1\nsae_pwe=2\n", sockets.display());
-    ensure!(
-        config.lines().eq([
-            format!("ctrl_interface={}", sockets.display()),
-            "update_config=0".to_string(),
-            "p2p_disabled=1".to_string(),
-            "pmf=1".to_string(),
-            "sae_pwe=2".to_string(),
-        ]),
-        "generated wpa_supplicant config is invalid"
-    );
+    let mut config = match fs::read_to_string(&settings) {
+        Ok(existing) => existing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("read {}", settings.display())),
+    };
+    if config.is_empty() {
+        config.push_str(&format!("ctrl_interface={}\nupdate_config=0\np2p_disabled=1\npmf=1\nsae_pwe=2\n", sockets.display()));
+    }
+    if !config.ends_with('\n') {
+        config.push('\n');
+    }
+    let country = cfg.country.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("CN");
+    for required in ["disable_scan_offload=1".to_string(), format!("country={country}")] {
+        if !config.lines().any(|line| line == required.as_str()) {
+            config.push_str(&required);
+            config.push('\n');
+        }
+    }
+    let control = format!("ctrl_interface={}", sockets.display());
+    ensure!(config.lines().any(|line| line == control.as_str()), "generated wpa_supplicant config has no control interface");
     fs::write(&settings, &config).with_context(|| format!("write {}", settings.display()))?;
     fs::set_permissions(&settings, fs::Permissions::from_mode(0o644)).with_context(|| format!("open {} to the supplicant", settings.display()))?;
     let socket = sockets.join(&cfg.interface);
@@ -915,14 +1014,22 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
         args,
         settings.display()
     ));
-    let mut child = Process::new(&cfg.supplicant)
+    let mut command = Process::new(&cfg.supplicant);
+    command
         .args(args)
         .arg(&settings)
         .env("LD_LIBRARY_PATH", path.join(":"))
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(preload) = cfg.preload.as_deref().filter(|p| !p.trim().is_empty()) {
+        let _ = skyward_sys::kmsg(&format!("wpa_supplicant LD_PRELOAD={preload}"));
+        command.env("LD_PRELOAD", preload);
+    } else {
+        let _ = skyward_sys::kmsg("wpa_supplicant starting without LD_PRELOAD");
+    }
+    let mut child = command
         .spawn()
         .with_context(|| format!("start {}", cfg.supplicant))?;
     let until = Instant::now() + SOCKET_WAIT;

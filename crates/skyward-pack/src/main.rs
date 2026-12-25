@@ -20,6 +20,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// Print an image's header and the files in its ramdisk.
     List { image: PathBuf },
@@ -68,6 +69,10 @@ enum Cmd {
         /// The monospaced typeface's licence, which goes with it.
         #[arg(long)]
         mono_license: PathBuf,
+        /// An optional AIDL wpa_supplicant LD_PRELOAD shim, copied to the
+        /// recovery ramdisk as skyward/libwpa_aidl_shim.so.
+        #[arg(long)]
+        preload: Option<PathBuf>,
         /// A folder of Magisk's boot-patch tools (magiskboot, magiskinit,
         /// boot_patch.sh, …), added under system/bin/magisk/ so the Magisk
         /// page can install Magisk without a zip.
@@ -139,7 +144,7 @@ fn main() -> Result<()> {
             img.kernel = BootImage::read(&kernel)?.kernel;
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, magisk_dir, magisk_alpha_dir, sukisu_dir, out } => {
+        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, preload, magisk_dir, magisk_alpha_dir, sukisu_dir, out } => {
             let size = partition_size(&stock)?;
             let mut img = BootImage::read(&stock)?;
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
@@ -163,6 +168,15 @@ fn main() -> Result<()> {
             rd.add(paths::FONT, 0o644, read(&font)?)?;
             rd.add(paths::MONO, 0o644, read(&mono)?)?;
             rd.add(paths::MONO_LICENSE, 0o644, read(&mono_license)?)?;
+            if let Some(preload) = preload.as_deref() {
+                ensure!(
+                    preload.is_file(),
+                    "--preload file does not exist or is not a regular file: {}",
+                    preload.display()
+                );
+                let shim = std::fs::read(preload).with_context(|| format!("read preload {}", preload.display()))?;
+                rd.add(paths::WLAN_SHIM, 0o644, shim)?;
+            }
             // A stock ramdisk may run logd without any scheduling profiles,
             // and logd stops as soon as it cannot find the one it asks for.
             if rd.find(paths::TASK_PROFILES).is_none() {
@@ -237,7 +251,14 @@ fn main() -> Result<()> {
             // below it is refused as a rollback even unlocked.
             let rollback_index = avb::stock_rollback_index(&std::fs::read(&stock).with_context(|| format!("read {}", stock.display()))?)
                 .with_context(|| format!("{} has no vbmeta image the rollback index is read of", stock.display()))?;
-            write(&out, &img, &avb::footed(&bytes, "recovery", size, &Sha256::digest(&bytes), rollback_index)?)
+            let whole = avb::footed(&bytes, "recovery", size, &Sha256::digest(&bytes), rollback_index)?;
+            ensure!(
+                whole.len() == size,
+                "packed recovery image is {} bytes, not the required {}-byte partition size",
+                whole.len(),
+                size
+            );
+            write(&out, &img, &whole)
         }
         Cmd::Stock { config, out } => {
             let stock = skyward_config::DeviceConfig::load(&config)?.stock.with_context(|| format!("{} names no stock build", config.display()))?;
