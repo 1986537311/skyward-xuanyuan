@@ -10,6 +10,8 @@ pub mod ramdisk {
     pub const CONFIG: &str = "skyward/device.toml";
     /// The UI typeface.
     pub const FONT: &str = "skyward/MiSansVF.ttf";
+    /// An optional LD_PRELOAD shim for vendor wpa_supplicant builds.
+    pub const WLAN_SHIM: &str = "skyward/libwpa_aidl_shim.so";
     /// The terminal's monospaced typeface.
     pub const MONO: &str = "skyward/KirkMono-Regular.ttf";
     /// The monospaced typeface's licence, which travels with every copy of
@@ -147,6 +149,12 @@ pub struct Wlan {
     /// The page the stock system asks over plain HTTP to tell whether a
     /// network reaches the internet, which answers 204 with nothing.
     pub probe: String,
+    /// An optional shim loaded before the phone's wpa_supplicant starts.
+    #[serde(default)]
+    pub preload: Option<String>,
+    /// The regulatory country used by wpa_supplicant. CN is the fallback.
+    #[serde(default)]
+    pub country: Option<String>,
 }
 
 /// A value written to a file, such as a switch in sysfs.

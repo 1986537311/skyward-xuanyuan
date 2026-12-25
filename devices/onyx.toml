@@ -46,6 +46,7 @@ libraries = ["/mnt/system/system/lib64/bootstrap", "/mnt/system/system/lib64", "
 service = "android.hardware.wifi.supplicant.ISupplicant/default"
 probe = "http://connect.rom.miui.com/generate_204"
 preload = "/skyward/libwpa_aidl_shim.so"
+country = "CN"
 
 [update]
 server = "https://update.miui.com/updates/miotaV3.php"
